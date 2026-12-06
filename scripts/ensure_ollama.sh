@@ -2,9 +2,10 @@
 # Ensure Ollama is reachable before journalLinker / pushwatcher jobs that need it.
 # Safe to source: uses return, not exit (exit in a sourced script kills the parent).
 #
-# There is one Ollama on this host: the user unit ollama.service on
-# 127.0.0.1:11434 (~/bin/ai-core). Systemd units get OLLAMA_URL from
-# ~/bin/ai-core/ollama.env; if the server is down, start it — no fallbacks.
+# There is one Ollama on this host: the user unit ollama.service, reached on
+# 127.0.0.1:11434 through ollama-gate (~/bin/ai-core). Systemd units get
+# OLLAMA_URL from ~/bin/ai-core/ollama.env; if the server is down, start it —
+# no fallbacks. During a GPU hold, wait for the GPU first (gpu-wait).
 set -euo pipefail
 
 ensure_ollama() {
@@ -21,6 +22,16 @@ ok = any(n == model or n.split(':', 1)[0] == base for n in names)
 sys.exit(0 if ok else 1)
 " "$model" 2>/dev/null
   }
+
+  # While the GPU is held for ComfyUI / LoRA training, the Ollama gate on
+  # :11434 answers generation with 503 "GPU busy". Queue here instead of
+  # failing: gpu-wait returns at once when the GPU is free, otherwise blocks
+  # until the hold ends (TJ is alerted after 12 h). See ~/bin/README.md.
+  local gpu_wait="${GPU_WAIT_BIN:-$HOME/bin/ai-core/gpu-wait}"
+  if [[ -x "$gpu_wait" ]]; then
+    "$gpu_wait" --name "journal-linker:$(basename "$0" .sh)" \
+      || echo "ensure-ollama: gpu-wait exited $? — continuing" >&2
+  fi
 
   if ! curl -fsS --max-time 3 "${url}/api/version" >/dev/null 2>&1; then
     # ExecStartPost in ollama.service blocks until the API answers.
