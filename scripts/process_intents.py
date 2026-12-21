@@ -161,7 +161,7 @@ DEFAULT_LLMLIBRARIAN_MCP_PATH = "/mcp"
 DEFAULT_LLMLIBRARIAN_MCP_TIMEOUT = 2.0
 DEFAULT_LLMLIBRARIAN_MCP_N_RESULTS = 5
 DEFAULT_LOCAL_CORTEX_HITS = 3
-INTENT_IDEMPOTENCY_VERSION = "3"
+INTENT_IDEMPOTENCY_VERSION = "4"
 KEEP_ALIVE = "5m"
 
 LEDGER_FILENAME = "intent_delivery_ledger.jsonl"
@@ -604,31 +604,90 @@ def infer_journal_timestamp(source_path: Path) -> str:
 # Idempotency key
 # ---------------------------------------------------------------------------
 
+def normalize_intent_raw(intent_raw: str) -> str:
+    """Lowercase alphanumeric words joined by single spaces.
+
+    The local gate re-extracts the same intent with drifting punctuation,
+    casing and length ("Call the dentist." vs "call the dentist"), so keys
+    and matches are built on this form, never on the raw string.
+    """
+    return " ".join(re.findall(r"[a-z0-9]+", (intent_raw or "").lower()))
+
+
+def intents_equivalent(a: str, b: str) -> bool:
+    """True when one normalized phrase appears whole-word inside the other.
+
+    A note saved repeatedly while being written makes the gate emit growing
+    spans of one sentence ("call the dentist" ->
+    "call the dentist about the cleaning"); those are one intent.
+    """
+    na, nb = normalize_intent_raw(a), normalize_intent_raw(b)
+    if not na or not nb:
+        return False
+    short, long_ = sorted((na, nb), key=len)
+    return f" {short} " in f" {long_} "
+
+
 def compute_idempotency_key(
     source_path: Path,
     source_date: str,
     intent_raw: str,
-    category: str,
-    gate_model: str,
-    gate_style: str,
+    category: str = "",
+    gate_model: str = "",
+    gate_style: str = "",
     intent_class: str = "task_intent",
 ) -> str:
-    """Return lowercase hex SHA-256 of a fixed-order fingerprint document.
+    """Return lowercase hex SHA-256 of (source entry, normalized intent).
 
-    Keyed on intent content only — stable across note edits (e.g. wikilink
-    insertion by Scribe) that don't change the intent itself.
+    v4: category, intent_class and gate model/style are NOT part of the key.
+    The gate flips category/class between runs for the same sentence, and
+    each flip used to mint a new key -> a new cortex note. The extra
+    parameters stay in the signature for callers; they are ignored.
+    Near-identical spans are folded onto an existing key separately by
+    ``find_equivalent_ledger_key``.
     """
     fingerprint = "\n".join([
         f"intent_idempotency_version={INTENT_IDEMPOTENCY_VERSION}",
         f"source_path={source_path.expanduser().resolve().as_posix()}",
         f"source_date={source_date}",
-        f"intent_raw={intent_raw}",
-        f"category={category}",
-        f"intent_class={intent_class}",
-        f"gate_model={gate_model}",
-        f"gate_style={gate_style}",
+        f"intent_norm={normalize_intent_raw(intent_raw)}",
     ])
     return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+
+
+def find_equivalent_ledger_key(
+    ledger: dict,
+    source_path: Path,
+    intent_raw: str,
+) -> str | None:
+    """Return the key of a prior ledger row for the same intent, if any.
+
+    Same intent = same resolved source note and ``intents_equivalent`` raw
+    text, regardless of category/intent_class or key version. Prefers a row
+    whose routing already succeeded so a re-fire reuses it instead of
+    routing (and writing a note) again.
+    """
+    want = source_path.expanduser().resolve().as_posix()
+    matches: list[tuple[int, str]] = []
+    for key, rec in ledger.items():
+        sp = rec.get("source_path") or ""
+        if not sp:
+            continue
+        try:
+            sp_norm = Path(sp).expanduser().resolve().as_posix()
+        except Exception:
+            sp_norm = sp
+        if sp_norm != want:
+            continue
+        seen_raws = [rec.get("intent_raw") or ""] + list(rec.get("intent_raw_aliases") or [])
+        if not any(intents_equivalent(r, intent_raw) for r in seen_raws):
+            continue
+        rank = 0 if rec.get("claude_status") == "succeeded" else 1
+        matches.append((rank, key))
+    if not matches:
+        return None
+    matches.sort(key=lambda m: m[0])
+    return matches[0][1]
 
 
 def build_envelope(
@@ -1474,6 +1533,29 @@ def _yaml_double_quoted(value: str) -> str:
     return f'"{escaped}"'
 
 
+# Key suffix is optional: notes written before the suffix existed are
+# "<date> <title>.md".
+_CORTEX_NOTE_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (.+?)(?: ([0-9a-f]{8}|note))?\.md$")
+
+
+def find_existing_cortex_note(cortex_dir: Path, date_prefix: str, safe_title: str) -> Path | None:
+    """Oldest cortex note (any category) named ``<date> <title> <key8>.md``.
+
+    Title comparison is case-insensitive.
+    """
+    if not cortex_dir.is_dir():
+        return None
+    want = safe_title.casefold()
+    hits: list[Path] = []
+    for path in cortex_dir.glob(f"*/{date_prefix} *.md"):
+        m = _CORTEX_NOTE_NAME_RE.match(path.name)
+        if m and m.group(1) == date_prefix and m.group(2).casefold() == want:
+            hits.append(path)
+    if not hits:
+        return None
+    return min(hits, key=lambda p: (p.stat().st_mtime_ns, p.as_posix()))
+
+
 def write_cortex_note(
     cortex_dir: Path,
     title: str,
@@ -1498,6 +1580,15 @@ def write_cortex_note(
     # the same day do not overwrite each other on disk.
     key_prefix = (claude_idempotency_key or "")[:8] or "note"
     note_path = subdir / f"{date_prefix} {safe_title} {key_prefix}.md"
+
+    # One note per (date, title): if any category already holds a note with
+    # this date and title under another key, keep it and write nothing.
+    # The routing model gives the same intent the same title even when the
+    # gate's span or category drifted enough to dodge the ledger match.
+    existing = find_existing_cortex_note(cortex_dir, date_prefix, safe_title)
+    if existing is not None and existing != note_path:
+        _log("cortex", f"skip: same date+title already at {existing}")
+        return existing
 
     # Source as Obsidian wikilink from timestamp date
     source_link = f"[[{date_prefix}]]"
@@ -2916,6 +3007,20 @@ def run_intent_pipeline(
             gate_model, gate_style,
             intent_class=intent_class,
         )
+        equivalent_key = find_equivalent_ledger_key(ledger, source_path, intent_raw)
+        if equivalent_key and equivalent_key != claude_idempotency_key:
+            _log(
+                "intent",
+                f"[{intent_index + 1}/{len(intents)}] same intent as "
+                f"{equivalent_key[:16]}… (raw={ledger[equivalent_key].get('intent_raw')!r}) — reusing key",
+            )
+            claude_idempotency_key = equivalent_key
+            # Remember this span so later fragments of it ("the cleaning") match too.
+            canon = ledger[equivalent_key]
+            aliases = list(canon.get("intent_raw_aliases") or [])
+            if intent_raw != canon.get("intent_raw") and intent_raw not in aliases and not dry_run:
+                canon["intent_raw_aliases"] = (aliases + [intent_raw])[-20:]
+                upsert_ledger_entry(state_dir, ledger, canon)
 
         _log(
             "intent",
@@ -3036,6 +3141,7 @@ def run_intent_pipeline(
                     "urgency",
                     "format",
                     "action",
+                    "intent_raw_aliases",
                 )
                 if k in ledger_entry
             }
