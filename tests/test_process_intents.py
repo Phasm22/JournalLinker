@@ -219,15 +219,132 @@ class TestIdempotencyKey(unittest.TestCase):
         k2 = self._key()  # no stat in key anymore
         self.assertEqual(k1, k2)
 
-    def test_key_changes_when_model_changes(self):
-        k1 = self._key(gate_model="phi4:14b")
-        k2 = self._key(gate_model="qwen2.5:32b")
-        self.assertNotEqual(k1, k2)
+    def test_key_ignores_gate_model_category_and_class(self):
+        # The gate flips category/intent_class between runs for one sentence;
+        # each flip used to mint a new key and a duplicate note.
+        base = self._key()
+        self.assertEqual(base, self._key(gate_model="phi4:14b", gate_style="phi4"))
+        self.assertEqual(base, self._key(category="reminder"))
+        self.assertEqual(base, self._key(intent_class="latent_interest"))
 
-    def test_key_changes_when_intent_class_changes(self):
-        k1 = self._key(intent_class="task_intent")
-        k2 = self._key(intent_class="purchase_intent")
-        self.assertNotEqual(k1, k2)
+    def test_key_ignores_punctuation_and_case(self):
+        self.assertEqual(
+            self._key(intent_raw="Call the Dentist."),
+            self._key(intent_raw="call the dentist"),
+        )
+
+    def test_key_changes_with_source_note(self):
+        self.assertNotEqual(
+            self._key(),
+            self._key(source_path=Path("/tmp/2026-04-17.md"), source_date="2026-04-17"),
+        )
+
+
+class TestIntentEquivalence(unittest.TestCase):
+    def test_growing_span_is_same_intent(self):
+        self.assertTrue(pi.intents_equivalent(
+            "call the dentist",
+            "remember to call the dentist about the cleaning, and book it",
+        ))
+
+    def test_whole_word_only(self):
+        self.assertFalse(pi.intents_equivalent("bike", "fix the bikeshed door"))
+
+    def test_different_sentences_differ(self):
+        self.assertFalse(pi.intents_equivalent(
+            "I need to call the dentist",
+            "I already called the dentist",
+        ))
+
+    def test_empty_never_matches(self):
+        self.assertFalse(pi.intents_equivalent("", "anything"))
+
+
+class TestPipelineRefireDedupe(unittest.TestCase):
+    """Reproduces one journal note saved repeatedly while being written.
+
+    Each watcher run saw a longer span of the same sentence, sometimes under
+    a different category/intent_class, and wrote a new cortex note each time.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self._tmp.name) / "state"
+        self.state_dir.mkdir()
+        self.cortex_dir = Path(self._tmp.name) / "cortex"
+        self.note = Path(self._tmp.name) / "2026-12-20.md"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, text, gate_intents, title, routed):
+        self.note.write_text(text, encoding="utf-8")
+        mock_ollama = mock.MagicMock()
+        mock_ollama.chat.return_value = {"message": {"content": json.dumps({"intents": gate_intents})}}
+        claude = {
+            "urgency": "low",
+            "format": "digest",
+            "title": title,
+            "body": "Book it this week.",
+            "defer_to": "",
+            "feedback_prompt": "",
+        }
+
+        def route(*a, **k):
+            routed.append(1)
+            return dict(claude)
+
+        with mock.patch.dict("sys.modules", {"ollama": mock_ollama}):
+            with mock.patch.object(pi, "call_routing_model", side_effect=route):
+                return pi.run_intent_pipeline(
+                    self.note,
+                    gate_model="qwen2.5:14b",
+                    gate_style="qwen25",
+                    routing_model="gpt-4o-mini",
+                    cortex_dir=self.cortex_dir,
+                    state_dir=self.state_dir,
+                    enrichment_mode="off",
+                    in_flight_ttl=300,
+                    dry_run=False,
+                    verbose=False,
+                )
+
+    def _notes(self):
+        return sorted(p.relative_to(self.cortex_dir).as_posix() for p in self.cortex_dir.rglob("*.md"))
+
+    def test_growing_span_and_category_flip_write_one_note(self):
+        routed: list = []
+        runs = [
+            ("Need to call the dentist/(abo).",
+             [{"intent_raw": "Need to call the dentist/(abo)", "category": "reminder"}]),
+            ("Need to call the dentist/(abo). the cleaning",
+             [{"intent_raw": "Need to call the dentist/(abo). the cleaning",
+               "category": "commitment", "intent_class": "latent_interest"}]),
+            ("Need to call the dentist/(abo). the cleaning, the x-ray",
+             [{"intent_raw": "the cleaning", "category": "reminder"},
+              {"intent_raw": "Need to call the dentist/(abo). the cleaning, the x-ray",
+               "category": "reminder"}]),
+        ]
+        for text, intents in runs:
+            self.assertEqual(self._run(text, intents, "Call the dentist", routed), pi.EXIT_SUCCESS)
+        self.assertEqual(len(self._notes()), 1, self._notes())
+        self.assertEqual(len(routed), 1)
+
+    def test_reworded_span_same_title_keeps_first_note(self):
+        routed: list = []
+        self._run("the bike shop", [{"intent_raw": "the bike shop", "category": "reminder"}], "Bike shop", routed)
+        self._run("they bike shop", [{"intent_raw": "they bike shop", "category": "reminder"}], "Bike shop", routed)
+        notes = self._notes()
+        self.assertEqual(len(notes), 1, notes)
+
+    def test_distinct_intents_still_get_their_own_notes(self):
+        routed: list = []
+        self._run("call doctor", [{"intent_raw": "call doctor", "category": "task"}], "Call doctor", routed)
+        self._run("call doctor. buy milk",
+                  [{"intent_raw": "call doctor", "category": "task"},
+                   {"intent_raw": "buy milk", "category": "task"}], "Buy milk", routed)
+        self.assertEqual(len(self._notes()), 2, self._notes())
+        self.assertEqual(len(routed), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -1164,7 +1281,9 @@ class TestCortexNoteFormat(unittest.TestCase):
             # Should also be in the reminder/ subdir
             self.assertEqual(path.parent.name, "reminder")
 
-    def test_same_title_does_not_overwrite_distinct_keys(self):
+    def test_same_date_and_title_keeps_first_note(self):
+        # One note per (date, title): a second key never overwrites the first
+        # and never adds a sibling copy, even from another category.
         with tempfile.TemporaryDirectory() as tmpdir:
             cortex_dir = Path(tmpdir) / "cortex"
             path_a = self._write(
@@ -1175,17 +1294,44 @@ class TestCortexNoteFormat(unittest.TestCase):
             )
             path_b = self._write(
                 cortex_dir=cortex_dir,
-                title="Call doctor",
+                title="call doctor",
                 body="second",
+                category="reminder",
+                claude_idempotency_key="bbbbbbbbbbbbbbbb",
+            )
+            self.assertEqual(path_a, path_b)
+            self.assertIn("first", path_a.read_text())
+            self.assertEqual(len(list(cortex_dir.rglob("*.md"))), 1)
+
+    def test_legacy_unkeyed_note_blocks_copy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cortex_dir = Path(tmpdir) / "cortex"
+            legacy = cortex_dir / "task" / "2026-04-16 Follow up with accountant.md"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("legacy", encoding="utf-8")
+            path = self._write(cortex_dir=cortex_dir)
+            self.assertEqual(path, legacy)
+            self.assertEqual(legacy.read_text(), "legacy")
+
+    def test_same_title_other_date_gets_own_note(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cortex_dir = Path(tmpdir) / "cortex"
+            path_a = self._write(cortex_dir=cortex_dir, claude_idempotency_key="aaaaaaaaaaaaaaaa")
+            path_b = self._write(
+                cortex_dir=cortex_dir,
+                timestamp="2026-04-17T00:00:00",
                 claude_idempotency_key="bbbbbbbbbbbbbbbb",
             )
             self.assertNotEqual(path_a, path_b)
-            self.assertTrue(path_a.exists())
-            self.assertTrue(path_b.exists())
-            self.assertIn("first", path_a.read_text())
+            self.assertTrue(path_a.exists() and path_b.exists())
+
+    def test_same_key_rewrites_in_place(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cortex_dir = Path(tmpdir) / "cortex"
+            path_a = self._write(cortex_dir=cortex_dir, body="first")
+            path_b = self._write(cortex_dir=cortex_dir, body="second")
+            self.assertEqual(path_a, path_b)
             self.assertIn("second", path_b.read_text())
-            self.assertIn("aaaaaaaa", path_a.name)
-            self.assertIn("bbbbbbbb", path_b.name)
 
     def test_feedback_prompt_quotes_are_yaml_escaped(self):
         with tempfile.TemporaryDirectory() as tmpdir:
